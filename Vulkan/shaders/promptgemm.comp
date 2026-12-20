@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One routed tile per workgroup Y. Each thread computes 4 rows x 2 tokens.
+layout(local_size_x=TILE/2,local_size_y=16) in;
+layout(std430,binding=0) readonly buffer Weights { uint raw[]; };
+layout(std430,binding=1) readonly buffer Tiles { uint meta[]; };
+layout(std430,binding=2) readonly buffer Inputs { vec4 x[]; };
+layout(std430,binding=3) writeonly buffer Outputs { float y[]; };
+layout(push_constant) uniform Push { uint rows,cols,xoff,yoff,table; } p;
+#include "gguf.glsl"
+shared float a[32][64], b[32][TILE];
+#if FUSED
+shared float u[32][64];
+#endif
+void main(){
+    uint tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y,t=gl_LocalInvocationIndex;
+    uint m=p.table+4u*gl_WorkGroupID.y, start=meta[m], n=meta[m+1u];
+    uint row=gl_WorkGroupID.x*64u;
+    vec4 acc[2]; acc[0]=acc[1]=vec4(0);
+#if FUSED
+    vec4 up[2]; up[0]=up[1]=vec4(0);
+#endif
+    for(uint k=0u;k<p.cols/32u;k++){
+        for(uint j=t;j<512u;j+=uint(TILE)*8u){
+            uint r=j/8u, lane=j%8u, blk=(row+r)*(p.cols/32u)+k;
+            vec4 w=readGGUF(meta[m+2u],blk,lane,uint(CODEC));
+            for(uint z=0u;z<4u;z++) a[4u*lane+z][r]=w[z];
+#if FUSED
+            vec4 v=readGGUF(meta[m+3u],blk,lane,uint(CODEC));
+            for(uint z=0u;z<4u;z++) u[4u*lane+z][r]=v[z];
+#endif
+        }
+        uint token=t/8u, part=t%8u;
+        vec4 xv=vec4(0);
+        if(token<n) xv=x[p.xoff+(start+token)*(p.cols/4u)+k*8u+part];
+        for(uint z=0u;z<4u;z++) b[4u*part+z][token]=xv[z];
+        barrier();
+        for(uint j=0u;j<32u;j++){
+            vec4 w;
+#if FUSED
+            vec4 v;
+#endif
+            for(uint z=0u;z<4u;z++){
+                w[z]=a[j][ty*4u+z];
+#if FUSED
+                v[z]=u[j][ty*4u+z];
+#endif
+            }
+            for(uint z=0u;z<2u;z++){
+                float value=b[j][tx*2u+z];
+                acc[z]+=w*value;
+#if FUSED
+                up[z]+=v*value;
+#endif
+            }
+        }
+        barrier();
+    }
+    for(uint z=0u;z<2u;z++){
+        uint j=tx*2u+z;
+        if(j>=n) continue;
+        vec4 result=acc[z];
+#if FUSED
+        result=(result/(1.0+exp(-result)))*up[z];
+#endif
+        uint dst=p.yoff+(start+j)*p.rows+row+ty*4u;
+        for(uint i=0u;i<4u;i++) y[dst+i]=result[i];
+    }
+}

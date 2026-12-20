@@ -1,0 +1,84 @@
+#version 450
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer Pm { float prm[]; };
+layout(std430,binding=1) buffer St { float st[]; };
+layout(std430,binding=2) buffer Ar { float ar[]; };
+layout(push_constant) uniform P { uint u[14]; float eps; float sc; uint s[8]; } pc;
+#if MODE == 0
+// One output element per thread. Weights occupy the first words of the input.
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=pc.u[0]) return;
+    float v=0.0;
+    for(uint j=0u;j<pc.u[1];j++) v=fma(ar[j],ar[pc.u[2]+j*pc.u[0]+i],v);
+    ar[pc.u[3]+i]=v;
+}
+#else
+float sigm(float x) {
+    if(x>=0.0) return 1.0/(1.0+exp(-x));
+    float a=exp(max(x,-80.0));
+    return a/(1.0+a);
+}
+shared float tmp[256];
+#if MODE == 1
+// One group per 32 columns. Eight lanes split the key dimension.
+// Keep the decayed history in registers for both dot products.
+void main() {
+    uint t=gl_LocalInvocationID.x, c=t%32u, lane=t/32u;
+    uint head=gl_WorkGroupID.y, col=gl_WorkGroupID.x*32u+c;
+    uint nv=pc.u[4], kd=pc.u[5], vd=pc.u[6], nk=pc.u[7], keyDim=nk*kd;
+    uint base=pc.u[8]+head*kd*vd+col;
+    uint q=pc.u[0]+(head%nk)*kd;
+    float alpha=ar[pc.u[1]+nv+head]+prm[pc.u[9]+nv+head];
+    float decay=exp(prm[pc.u[9]+head]*(alpha>20.0?alpha:log(1.0+exp(alpha))));
+    float hist[16];
+    float mem=0.0;
+    for(uint i=0u;i<16u;i++) {
+        uint r=i*8u+lane;
+        hist[i]=st[base+r*vd]*decay;
+        mem+=hist[i]*ar[q+keyDim+r];
+    }
+    tmp[t]=mem;
+    barrier();
+    if(lane==0u) {
+        float m=tmp[c];
+        for(uint k=1u;k<8u;k++) m+=tmp[c+32u*k];
+        float v=ar[pc.u[0]+2u*keyDim+head*vd+col];
+        tmp[c]=(v-m)*sigm(ar[pc.u[1]+head]);
+    }
+    barrier();
+    float delta=tmp[c], o=0.0;
+    for(uint i=0u;i<16u;i++) {
+        uint r=i*8u+lane;
+        float h=hist[i]+ar[q+keyDim+r]*delta;
+        st[base+r*vd]=h;
+        o+=h*ar[q+r];
+    }
+    barrier();
+    tmp[t]=o;
+    barrier();
+    if(lane==0u) {
+        float v=tmp[c];
+        for(uint k=1u;k<8u;k++) v+=tmp[c+32u*k];
+        ar[pc.u[3]+head*vd+col]=v;
+    }
+}
+#else
+void main() {
+    uint t=gl_LocalInvocationID.x, h=gl_WorkGroupID.x, vd=pc.u[6];
+    uint idx=h*vd+t;
+    float v=t<vd?ar[pc.u[3]+idx]:0.0;
+    tmp[t]=v*v;
+    barrier();
+    for(uint step=128u;step>0u;step>>=1) {
+        if(t<step) tmp[t]+=tmp[t+step];
+        barrier();
+    }
+    if(t<vd) {
+        float z=ar[pc.u[2]+pc.u[10]+idx];
+        float r=1.0/sqrt(tmp[0]/float(vd)+pc.eps);
+        ar[pc.u[3]+idx]=v*r*prm[pc.u[9]+2u*pc.u[4]+t]*sigm(z);
+    }
+}
+#endif
+#endif

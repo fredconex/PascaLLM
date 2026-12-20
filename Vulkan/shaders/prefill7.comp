@@ -1,0 +1,127 @@
+#version 450
+layout(std430,binding=0) readonly buffer Params {float prm[];};
+layout(std430,binding=1) buffer State {float st[];};
+layout(std430,binding=2) buffer Arena {float ar[];};
+layout(push_constant) uniform P {uint u[14];float eps;float sc;uint s[8];} p;
+float sigmoid(float v){
+    float a=exp(-abs(v));
+    return v>=0.0?1.0/(1.0+a):a/(1.0+a);
+}
+#if MODE==0
+// One workgroup keeps a stripe of the 128-row state across the entire batch.
+// Eight lanes cooperate on each value column, sixteen columns per group.
+layout(local_size_x=128) in;
+shared float mem[128],outv[128],delta[16];
+void main(){
+    uint t=gl_LocalInvocationID.x,lane=t/16u,c=t%16u;
+    uint h=gl_WorkGroupID.y,col=gl_WorkGroupID.x*16u+c;
+    uint nv=p.u[4],vd=p.u[6],nk=p.u[7];
+    uint base=p.u[8]+h*128u*vd+col;
+    float hist[16];
+    for(uint i=0u;i<16u;i++) hist[i]=st[base+(i*8u+lane)*vd];
+    float a=prm[p.u[9]+h],bias=prm[p.u[9]+nv+h];
+    for(uint j=0u;j<p.s[7];j++){
+        uint cv=p.u[0]+j*p.s[0],ab=p.u[1]+j*p.s[1],q=cv+(h%nk)*128u;
+        float alpha=ar[ab+nv+h]+bias;
+        float decay=exp(a*(alpha>20.0?alpha:log(1.0+exp(alpha))));
+        float sum=0.0;
+        for(uint i=0u;i<16u;i++){
+            uint r=i*8u+lane;
+            hist[i]*=decay;
+            sum+=hist[i]*ar[q+128u*nk+r];
+        }
+        mem[t]=sum;
+        barrier();
+        if(lane==0u){
+            float v=mem[c];
+            for(uint i=1u;i<8u;i++)v+=mem[c+i*16u];
+            delta[c]=(ar[cv+256u*nk+h*vd+col]-v)*sigmoid(ar[ab+h]);
+        }
+        barrier();
+        float d=delta[c],o=0.0;
+        for(uint i=0u;i<16u;i++){
+            uint r=i*8u+lane;
+            hist[i]+=ar[q+128u*nk+r]*d;
+            o+=hist[i]*ar[q+r];
+        }
+        outv[t]=o;
+        barrier();
+        if(lane==0u){
+            float v=outv[c];
+            for(uint i=1u;i<8u;i++)v+=outv[c+i*16u];
+            ar[p.u[3]+j*p.s[3]+h*vd+col]=v;
+        }
+    }
+    for(uint i=0u;i<16u;i++)st[base+(i*8u+lane)*vd]=hist[i];
+}
+#elif MODE==1
+layout(local_size_x=128) in;
+shared float sums[128];
+void main(){
+    uint h=gl_WorkGroupID.x,j=gl_WorkGroupID.y,t=gl_LocalInvocationID.x,vd=p.u[6];
+    uint dst=p.u[3]+j*p.s[3]+h*vd,src=p.u[2]+j*p.s[2]+p.u[10]+h*vd;
+    float v=t<vd?ar[dst+t]:0.0;
+    sums[t]=v*v;
+    barrier();
+    for(uint k=64u;k>0u;k>>=1u){
+        if(t<k)sums[t]+=sums[t+k];
+        barrier();
+    }
+    if(t<vd) ar[dst+t]=v*inversesqrt(sums[0]/float(vd)+p.eps)*prm[p.u[9]+2u*p.u[4]+t]*sigmoid(ar[src+t]);
+}
+#elif MODE==2
+// F32 router projection. The final row is the shared expert gate.
+layout(local_size_x=256) in;
+shared float w[32][33],x[32][33];
+void main(){
+    uint t=gl_LocalInvocationID.x,a=t/16u,b=t%16u;
+    uint d=p.u[3],e=p.u[4],n=p.s[7];
+    uint row=gl_WorkGroupID.x*32u,tok=gl_WorkGroupID.y*32u;
+    vec2 v0=vec2(0),v1=vec2(0);
+    for(uint k=0u;k<d;k+=32u){
+        for(uint j=t;j<1024u;j+=256u){
+            uint z=j%32u,r=j/32u;
+            w[z][r]=row+r<=e?prm[p.u[2]+(row+r)*d+k+z]:0.0;
+            x[z][r]=tok+r<n?ar[p.u[0]+(tok+r)*d+k+z]:0.0;
+        }
+        barrier();
+        for(uint j=0u;j<32u;j++){
+            vec2 v=vec2(w[j][b],w[j][b+16u]);
+            v0+=v*x[j][a];v1+=v*x[j][a+16u];
+        }
+        barrier();
+    }
+    for(uint i=0u;i<2u;i++){
+        uint r=row+b+16u*i;
+        if(r<=e){
+            if(tok+a<n) ar[p.u[1]+r*n+tok+a]=v0[i];
+            if(tok+a+16u<n) ar[p.u[1]+r*n+tok+a+16u]=v1[i];
+        }
+    }
+}
+#else
+// Scan in expert order. Equal scores retain the smaller expert id.
+layout(local_size_x=64) in;
+void main(){
+    uint t=gl_GlobalInvocationID.x,n=p.s[7],e=p.u[4],k=p.u[5];
+    if(t>=n)return;
+    float best[8]; uint id[8];
+    for(uint i=0u;i<8u;i++){best[i]=-3.402823e38;id[i]=0u;}
+    for(uint i=0u;i<e;i++){
+        float score=ar[p.u[1]+i*n+t];
+        if(score<=best[k-1u]) continue;
+        uint j=k-1u;
+        while(j>0u && score>best[j-1u]){
+            best[j]=best[j-1u];id[j]=id[j-1u];j--;
+        }
+        best[j]=score;id[j]=i;
+    }
+    uint dst=p.u[6]+t*(2u*k+1u);
+    float maximum=best[0];
+    for(uint i=0u;i<k;i++){
+        ar[dst+i]=float(id[i]);
+        ar[dst+k+i]=exp(max(-80.0,best[i]-maximum));
+    }
+    ar[dst+2u*k]=ar[p.u[1]+e*n+t];
+}
+#endif

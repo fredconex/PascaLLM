@@ -1,0 +1,11 @@
+Hello, world! This is a test.
+  leading spaces and   multiple   spaces
+Numbers 1234567 and 3.14159 and 1000000000
+snake_case_name camelCaseName HTTPServer XMLHttpRequest
+tabs\there\nnew line\n\nblank lines\n   indented
+I'm don't we've They'll It's
+emoji 😀 test — dash… ellipsis “quotes”
+Ünïcödé àccents and 日本語のテキスト and Привет мир
+path/to/file.txt, a/b/c; x=1+2*3 (y) [z] {w}
+ALLCAPS Mixed123abc x   
+trailing spaces   

@@ -1,0 +1,27 @@
+#version 450
+// The first chunk initializes the running output, including unrouted tokens.
+// Each output token has exactly one owner per chunk. No floating point atomics.
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Batch { vec4 batch[]; };
+layout(std430,binding=1) readonly buffer Routes { uint meta[]; };
+layout(std430,binding=2) buffer Work { vec4 arena[]; };
+layout(push_constant) uniform Push { uint width,rows,base,first,src; } p;
+void main(){
+    uint t=gl_WorkGroupID.x;
+    for(uint i=gl_LocalInvocationID.x;i<p.width;i+=128u){
+#if MODE==0
+        arena[t*p.width+i]=batch[meta[3u*t]*p.width+i];
+#else
+        uint link=meta[3u*p.rows+t];
+        if(link==0u && p.first==0u) return;
+        uint dst=p.base+t*p.width+i;
+        vec4 sum=p.first!=0u ? vec4(0) : batch[dst];
+        while(link!=0u){
+            uint j=link-1u;
+            sum+=arena[p.src+j*p.width+i]*uintBitsToFloat(meta[3u*j+1u]);
+            link=meta[3u*j+2u];
+        }
+        batch[dst]=sum;
+#endif
+    }
+}

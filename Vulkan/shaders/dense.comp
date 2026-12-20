@@ -1,0 +1,131 @@
+#version 450
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer Pm { float prm[]; };
+layout(std430,binding=2) buffer Ar { float ar[]; };
+layout(std430,binding=3) buffer Cache { uvec4 kv[]; };
+layout(push_constant) uniform P { uint u[14]; float eps; float sc; uint s[8]; } pc;
+shared float red[256];
+float reduce(float a,bool maximum) {
+    uint t=gl_LocalInvocationID.x;
+    red[t]=a;
+    barrier();
+    for(uint step=128u;step>0u;step>>=1) {
+        if(t<step) red[t]=maximum?max(red[t],red[t+step]):red[t]+red[t+step];
+        barrier();
+    }
+    float result=red[0];
+    barrier();
+    return result;
+}
+#if MODE==0
+// Normalize Q and K per head, rotate, and append K and V to the layer cache.
+shared float norm[256],rot[256];
+uvec4 pack8(vec4 a,vec4 b) {
+    return uvec4(packHalf2x16(a.xy),packHalf2x16(a.zw),packHalf2x16(b.xy),packHalf2x16(b.zw));
+}
+void main() {
+    uint t=gl_LocalInvocationID.x, h=gl_WorkGroupID.x, tk=gl_WorkGroupID.y;
+    uint hd=pc.u[6],nh=pc.u[7],nk=pc.u[8],pos=pc.u[9]+tk;
+    bool q=h<nh;
+    uint b=q?pc.u[0]+(tk*nh+h)*hd:pc.u[1]+(tk*nk+h-nh)*hd;
+    float x=t<hd?ar[b+t]:0.0;
+    float r=inversesqrt(reduce(x*x,false)/float(hd)+pc.eps);
+    if(t<hd) norm[t]=x*r*prm[(q?pc.u[3]:pc.u[4])+t];
+    barrier();
+    uint ro=pc.u[5]+pos*pc.u[10],halfD=pc.u[10]/2u;
+    if(t<hd) {
+        float v=norm[t];
+        if(t<halfD) v=v*prm[ro+t]-norm[t+halfD]*prm[ro+halfD+t];
+        else if(t<2u*halfD) v=v*prm[ro+t-halfD]+norm[t-halfD]*prm[ro+t];
+        if(q) ar[b+t]=v;
+        else rot[t]=v;
+    }
+    barrier();
+    if(!q && t<hd/8u) {
+        uint w=(pos*nk+h-nh)*(hd/8u)+t;
+        uint i=t*8u,j=pc.u[2]+(tk*nk+h-nh)*hd+i;
+        kv[w]=pack8(vec4(rot[i],rot[i+1],rot[i+2],rot[i+3]),vec4(rot[i+4],rot[i+5],rot[i+6],rot[i+7]));
+        kv[pc.u[11]+w]=pack8(vec4(ar[j],ar[j+1],ar[j+2],ar[j+3]),vec4(ar[j+4],ar[j+5],ar[j+6],ar[j+7]));
+    }
+}
+#elif MODE==1
+// Causal grouped-query attention. Each group owns a contiguous KV range.
+shared float query[256],score[2048],partial[512];
+void main() {
+    uint t=gl_LocalInvocationID.x, tk=gl_WorkGroupID.y, g=gl_WorkGroupID.x;
+    uint hd=pc.u[2],nh=pc.u[3],nk=pc.u[4],parts=pc.u[6];
+    uint head=g/parts,base=(g%parts)*pc.u[7],end=pc.u[5]+tk+1u;
+    if(base>=end) return;
+    uint len=min(end-base,pc.u[7]),kvh=head/(nh/nk);
+    if(t<hd) query[t]=ar[pc.u[0]+(tk*nh+head)*hd+t];
+    barrier();
+    uint lane=t%8u;
+    for(uint it=0u;it<(len+31u)/32u;it++) {
+        uint c=it*32u+t/8u;
+        float v=0.0;
+        if(c<len) for(uint j=lane*8u;j<hd;j+=64u) {
+            uvec4 a=kv[((base+c)*nk+kvh)*(hd/8u)+j/8u];
+            v+=dot(unpackHalf2x16(a.x),vec2(query[j],query[j+1]))
+              +dot(unpackHalf2x16(a.y),vec2(query[j+2],query[j+3]))
+              +dot(unpackHalf2x16(a.z),vec2(query[j+4],query[j+5]))
+              +dot(unpackHalf2x16(a.w),vec2(query[j+6],query[j+7]));
+        }
+        uint r=(it%2u)*256u+t;
+        partial[r]=v;
+        barrier();
+        if(lane==0u && c<len) {
+            float s=0.0;
+            for(uint j=0u;j<8u;j++) s+=partial[r+j];
+            score[c]=s*pc.sc;
+        }
+    }
+    barrier();
+    float mx=-3e38;
+    for(uint i=t;i<len;i+=256u) mx=max(mx,score[i]);
+    mx=reduce(mx,true);
+    float mass=0.0;
+    for(uint i=t;i<len;i+=256u) {
+        float w=exp(score[i]-mx);
+        score[i]=w;
+        mass+=w;
+    }
+    mass=reduce(mass,false);
+    uint cols=hd/2u, ph=t/cols, col=t%cols;
+    vec2 sum=vec2(0.0);
+    for(uint i=ph;i<len;i+=256u/cols) {
+        uint word=((base+i)*nk+kvh)*cols+col;
+        sum+=score[i]*unpackHalf2x16(kv[pc.u[8]+word/4u][word%4u]);
+    }
+    partial[t*2u]=sum.x; partial[t*2u+1u]=sum.y;
+    barrier();
+    if(ph==0u) {
+        for(uint j=cols+t;j<256u;j+=cols) sum+=vec2(partial[j*2u],partial[j*2u+1u]);
+        uint dst=pc.u[1]+(tk*nh*parts+g)*(hd+2u);
+        if(t==0u) { ar[dst]=mx; ar[dst+1]=mass; }
+        ar[dst+2u+2u*t]=sum.x;
+        ar[dst+3u+2u*t]=sum.y;
+    }
+}
+#elif MODE==2
+void main() {
+    uint t=gl_LocalInvocationID.x, tk=gl_WorkGroupID.y, h=gl_WorkGroupID.x;
+    uint hd=pc.u[2],nh=pc.u[3],parts=pc.u[6];
+    if(t>=hd) return;
+    uint n=(pc.u[5]+tk)/pc.u[7]+1u;
+    uint base=pc.u[0]+(tk*nh+h)*parts*(hd+2u);
+    float mx=-3e38,mass=0.0,v=0.0;
+    for(uint i=0u;i<n;i++) mx=max(mx,ar[base+i*(hd+2u)]);
+    for(uint i=0u;i<n;i++) {
+        uint b=base+i*(hd+2u);
+        float w=exp(ar[b]-mx);
+        mass+=w*ar[b+1];
+        v+=w*ar[b+2+t];
+    }
+    ar[pc.u[1]+(tk*nh+h)*hd+t]=v/mass;
+}
+#else
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i<pc.u[2]) ar[pc.u[0]+i]+=ar[pc.u[1]+i];
+}
+#endif

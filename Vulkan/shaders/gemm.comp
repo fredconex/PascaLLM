@@ -1,0 +1,114 @@
+#version 450
+// Tiled matrix-matrix product for batches: 64 weight rows x 64 vectors per
+// workgroup, 32 values of the shared dimension per step (one Q8_0 block).
+// MODE 0: Q8_0, MODE 1: BF16, MODE 2: F16
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#ifdef NATIVE
+#extension GL_GOOGLE_include_directive : require
+layout(std430,binding=0) readonly buffer R { uint raw[]; };
+#include "gguf.glsl"
+#elif MODE == 0
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+#else
+layout(std430, binding = 0) readonly buffer W { uvec2 w2[]; };
+#endif
+layout(std430, binding = 1) readonly buffer S { float s[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+
+layout(push_constant) uniform P { uint rows; uint cols; uint n; uint xoff; uint yoff; uint woffq; uint woffs; } pc;
+
+shared float As[32][64];
+shared float Bs[32][64];
+
+void main()
+{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint t = ty * 16u + tx;
+    uint row0 = gl_WorkGroupID.x * 64u;
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint per = pc.cols / 4u;
+    uint blocks = pc.cols / 32u;
+    uint lr = t >> 2;
+    uint part = t & 3u;
+
+    float acc[4][4];
+    for (uint i = 0; i < 4; i++)
+        for (uint j = 0; j < 4; j++) acc[i][j] = 0.0;
+
+    for (uint kb = 0; kb < blocks; kb++) {
+        // weights: row lr, values part*8 .. part*8+7 of this block
+        uint row = row0 + lr;
+        float v[8];
+        for (uint i = 0; i < 8; i++) v[i] = 0.0;
+        if (row < pc.rows) {
+            uint base = pc.woffq + row * per + kb * 8u + part * 2u;
+#ifdef NATIVE
+            for (uint w = 0; w < 2; w++) {
+                vec4 vals = readGGUF(pc.woffq*4u, row*blocks+kb, part*2u+w, uint(NATIVE));
+                for (uint j=0u; j<4u; ++j) v[w*4u+j] = vals[j];
+            }
+#elif MODE == 0
+            float sc = s[pc.woffs + row * blocks + kb];
+            for (uint w = 0; w < 2; w++) {
+                uint word = q[base + w];
+                v[w * 4 + 0] = sc * float(bitfieldExtract(int(word), 0, 8));
+                v[w * 4 + 1] = sc * float(bitfieldExtract(int(word), 8, 8));
+                v[w * 4 + 2] = sc * float(bitfieldExtract(int(word), 16, 8));
+                v[w * 4 + 3] = sc * float(bitfieldExtract(int(word), 24, 8));
+            }
+#elif MODE == 1
+            for (uint w = 0; w < 2; w++) {
+                uvec2 u = w2[base + w];
+                v[w * 4 + 0] = uintBitsToFloat(u.x << 16);
+                v[w * 4 + 1] = uintBitsToFloat(u.x & 0xFFFF0000u);
+                v[w * 4 + 2] = uintBitsToFloat(u.y << 16);
+                v[w * 4 + 3] = uintBitsToFloat(u.y & 0xFFFF0000u);
+            }
+#else
+            for (uint w = 0; w < 2; w++) {
+                uvec2 u = w2[base + w];
+                vec2 a = unpackHalf2x16(u.x);
+                vec2 b = unpackHalf2x16(u.y);
+                v[w * 4 + 0] = a.x; v[w * 4 + 1] = a.y;
+                v[w * 4 + 2] = b.x; v[w * 4 + 3] = b.y;
+            }
+#endif
+        }
+        for (uint i = 0; i < 8; i++) As[part * 8u + i][lr] = v[i];
+
+        // vectors: token lr, the same 8 values
+        uint tok = tok0 + lr;
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        if (tok < pc.n) {
+            uint xb = pc.xoff + tok * per + kb * 8u + part * 2u;
+            a = x4[xb];
+            b = x4[xb + 1u];
+        }
+        Bs[part * 8u + 0u][lr] = a.x; Bs[part * 8u + 1u][lr] = a.y;
+        Bs[part * 8u + 2u][lr] = a.z; Bs[part * 8u + 3u][lr] = a.w;
+        Bs[part * 8u + 4u][lr] = b.x; Bs[part * 8u + 5u][lr] = b.y;
+        Bs[part * 8u + 6u][lr] = b.z; Bs[part * 8u + 7u][lr] = b.w;
+        barrier();
+
+        for (uint k = 0; k < 32; k++) {
+            float av[4], bv[4];
+            for (uint i = 0; i < 4; i++) av[i] = As[k][ty * 4u + i];
+            for (uint j = 0; j < 4; j++) bv[j] = Bs[k][tx * 4u + j];
+            for (uint i = 0; i < 4; i++)
+                for (uint j = 0; j < 4; j++) acc[i][j] += av[i] * bv[j];
+        }
+        barrier();
+    }
+
+    for (uint j = 0; j < 4; j++) {
+        uint tok = tok0 + tx * 4u + j;
+        if (tok >= pc.n) continue;
+        for (uint i = 0; i < 4; i++) {
+            uint row = row0 + ty * 4u + i;
+            if (row < pc.rows) y[pc.yoff + tok * pc.rows + row] = acc[i][j];
+        }
+    }
+}

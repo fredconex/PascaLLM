@@ -1,0 +1,173 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NemoChonk routed experts on raw GGUF weights.
+//  MODE 0: one weight matrix of one expert times its token vectors (up: activation, down: plain)
+//  MODE 1: weighted sum of the ten expert outputs of every token
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer R { uint raw[]; };
+layout(std430,binding=1) buffer IO { uint io[]; };
+layout(std430,binding=2) buffer MID { float mid[]; };
+layout(std430,binding=3) readonly buffer JB { uint jb[]; };
+layout(push_constant) uniform P { uint u[24]; } pc;
+#include "gguf.glsl"
+#include "nctables.glsl"
+
+const float KMX[16] = float[16](0.0,1.0,2.0,3.0,4.0,6.0,8.0,12.0,0.0,-1.0,-2.0,-3.0,-4.0,-6.0,-8.0,-12.0);
+
+uint scale3k(uint b, uint i)
+{
+    uint lo = (i < 8u) ? (byteAt(b + 96u + i) & 15u) : (byteAt(b + 96u + i - 8u) >> 4);
+    uint hi = (byteAt(b + 104u + (i & 3u)) >> (2u * (i >> 2))) & 3u;
+    return lo | (hi << 4);
+}
+
+// 32 weights of group blk (counted from the start of the matrix at byte base)
+void dec32(uint codec, uint base, uint blk, out float w[32])
+{
+    if (codec <= 4u) {
+        for (uint j = 0u; j < 8u; j++) {
+            vec4 v = readGGUF(base, blk, j, codec);
+            w[4u*j] = v.x; w[4u*j+1u] = v.y; w[4u*j+2u] = v.z; w[4u*j+3u] = v.w;
+        }
+        return;
+    }
+    if (codec == 10u) {
+        uint b = base + blk * 17u;
+        uint e = byteAt(b);
+        float sc = (e == 0u) ? uintBitsToFloat(0x00200000u) : (e == 1u) ? uintBitsToFloat(0x00400000u)
+                 : uintBitsToFloat((e - 1u) << 23);
+        for (uint j = 0u; j < 16u; j++) {
+            uint q = byteAt(b + 1u + j);
+            w[j] = KMX[q & 15u] * sc;
+            w[j + 16u] = KMX[q >> 4] * sc;
+        }
+        return;
+    }
+    uint g = blk & 7u;
+    uint sb = blk >> 3;
+    if (codec == 5u) {                      // Q2_K
+        uint b = base + sb * 84u;
+        float d = h16(b + 80u), dm = h16(b + 82u);
+        for (uint l = 0u; l < 32u; l++) {
+            uint sc = byteAt(b + 2u * g + (l >> 4));
+            uint q = (byteAt(b + 16u + 32u * (g >> 2) + l) >> (2u * (g & 3u))) & 3u;
+            w[l] = d * float(sc & 15u) * float(q) - dm * float(sc >> 4);
+        }
+    } else if (codec == 6u) {               // Q3_K
+        uint b = base + sb * 110u;
+        float d = h16(b + 108u);
+        for (uint l = 0u; l < 32u; l++) {
+            float sc = float(int(scale3k(b, 2u * g + (l >> 4))) - 32);
+            int q = int((byteAt(b + 32u + 32u * (g >> 2) + l) >> (2u * (g & 3u))) & 3u);
+            if ((byteAt(b + l) & (1u << g)) == 0u) q -= 4;
+            w[l] = d * sc * float(q);
+        }
+    } else if (codec == 7u) {               // IQ3_XXS
+        uint b = base + sb * 98u;
+        float d = h16(b);
+        uint aux = byteAt(b + 66u + 4u*g) | (byteAt(b + 67u + 4u*g) << 8) | (byteAt(b + 68u + 4u*g) << 16) | (byteAt(b + 69u + 4u*g) << 24);
+        float db = d * (0.5 + float(aux >> 28)) * 0.5;
+        for (uint l = 0u; l < 4u; l++) {
+            uint sg = KSIGNS[(aux >> (7u * l)) & 127u];
+            uint g1 = G3XXS[byteAt(b + 2u + 8u*g + 2u*l)];
+            uint g2 = G3XXS[byteAt(b + 3u + 8u*g + 2u*l)];
+            for (uint j = 0u; j < 4u; j++) {
+                float a = float((g1 >> (8u*j)) & 255u), c = float((g2 >> (8u*j)) & 255u);
+                w[8u*l + j] = db * a * (((sg >> j) & 1u) != 0u ? -1.0 : 1.0);
+                w[8u*l + j + 4u] = db * c * (((sg >> (j + 4u)) & 1u) != 0u ? -1.0 : 1.0);
+            }
+        }
+    } else if (codec == 8u) {               // IQ3_S
+        uint b = base + sb * 110u;
+        float d = h16(b);
+        float db = d * float(1u + 2u * ((byteAt(b + 106u + (g >> 1)) >> (4u * (g & 1u))) & 15u));
+        uint qh = byteAt(b + 66u + g);
+        for (uint l = 0u; l < 4u; l++) {
+            uint sg = byteAt(b + 74u + 4u*g + l);
+            uint g1 = G3S[byteAt(b + 2u + 8u*g + 2u*l) | ((qh << (8u - 2u*l)) & 256u)];
+            uint g2 = G3S[byteAt(b + 3u + 8u*g + 2u*l) | ((qh << (7u - 2u*l)) & 256u)];
+            for (uint j = 0u; j < 4u; j++) {
+                float a = float((g1 >> (8u*j)) & 255u), c = float((g2 >> (8u*j)) & 255u);
+                w[8u*l + j] = db * a * (((sg >> j) & 1u) != 0u ? -1.0 : 1.0);
+                w[8u*l + j + 4u] = db * c * (((sg >> (j + 4u)) & 1u) != 0u ? -1.0 : 1.0);
+            }
+        }
+    } else {                                // IQ2_S
+        uint b = base + sb * 82u;
+        float d = h16(b);
+        uint sg0 = byteAt(b + 74u + g);
+        float db0 = d * (0.5 + float(sg0 & 15u)) * 0.25;
+        float db1 = d * (0.5 + float(sg0 >> 4)) * 0.25;
+        uint qh = byteAt(b + 66u + g);
+        for (uint l = 0u; l < 4u; l++) {
+            float dl = (l < 2u) ? db0 : db1;
+            uint idx = byteAt(b + 2u + 4u*g + l) | ((qh << (8u - 2u*l)) & 0x300u);
+            uint sg = byteAt(b + 34u + 4u*g + l);
+            uint lo = G2S[2u*idx], hi = G2S[2u*idx + 1u];
+            for (uint j = 0u; j < 8u; j++) {
+                uint gv = (j < 4u) ? ((lo >> (8u*j)) & 255u) : ((hi >> (8u*(j - 4u))) & 255u);
+                w[8u*l + j] = dl * float(gv) * (((sg >> j) & 1u) != 0u ? -1.0 : 1.0);
+            }
+        }
+    }
+}
+
+float act(float x) { float t = 16.0 * tanh(x / 16.0); return max(t, 0.0) * max(t, 0.0); }
+
+#if MODE==0
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint codec = pc.u[0], rows = pc.u[1], K = pc.u[2], isDown = pc.u[4];
+    uint row = gl_WorkGroupID.x * 64u + (t & 63u);
+    uint tg = t >> 6;
+    uint jbase = (pc.u[5] + gl_WorkGroupID.y) * 4u;
+    uint cnt = jb[jbase + 3u];
+    uint tile = gl_WorkGroupID.z * 16u;
+    if (row >= rows || tile >= cnt) return;
+    uint p0 = jb[jbase + 2u];
+    uint base = (isDown != 0u) ? jb[jbase + 1u] : jb[jbase];
+    uint groups = K / 32u;
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint xo[4];
+    for (uint q = 0u; q < 4u; q++) {
+        uint i = tile + tg + 4u * q;
+        xo[q] = 0xFFFFFFFFu;
+        if (i < cnt) {
+            if (isDown != 0u) xo[q] = (p0 + i - pc.u[10]) * K;
+            else xo[q] = pc.u[6] + io[pc.u[7] + p0 + i] * K;
+        }
+    }
+    for (uint g = 0u; g < groups; g++) {
+        float w[32];
+        dec32(codec, base, row * groups + g, w);
+        for (uint q = 0u; q < 4u; q++) {
+            if (xo[q] == 0xFFFFFFFFu) continue;
+            float s = 0.0;
+            if (isDown != 0u) for (uint k = 0u; k < 32u; k++) s += w[k] * mid[xo[q] + g * 32u + k];
+            else for (uint k = 0u; k < 32u; k++) s += w[k] * uintBitsToFloat(io[xo[q] + g * 32u + k]);
+            acc[q] += s;
+        }
+    }
+    for (uint q = 0u; q < 4u; q++) {
+        uint i = tile + tg + 4u * q;
+        if (i >= cnt) continue;
+        if (isDown != 0u) io[pc.u[8] + (p0 + i) * rows + row] = floatBitsToUint(acc[q]);
+        else mid[(p0 + i - pc.u[10]) * rows + row] = act(acc[q]);
+    }
+}
+#else
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    uint m = pc.u[1], lat = pc.u[2], nK = pc.u[3];
+    if (i >= m * lat) return;
+    uint tk = i / lat, r = i % lat;
+    float s = 0.0;
+    for (uint j = 0u; j < nK; j++) {
+        uint pi = io[pc.u[4] + tk * nK + j];
+        s += uintBitsToFloat(io[pc.u[5] + tk * nK + j]) * uintBitsToFloat(io[pc.u[8] + pi * lat + r]);
+    }
+    io[pc.u[9] + i] = floatBitsToUint(s);
+}
+#endif

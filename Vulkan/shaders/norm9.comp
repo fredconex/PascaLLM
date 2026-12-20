@@ -1,0 +1,27 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer P {float prm[];};
+layout(std430,binding=2) buffer A {float ar[];};
+layout(push_constant) uniform C {uint u[14];float eps;} p;
+shared float sums[64];
+void main(){
+    uint g=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,i=g*2048u+t;
+    float gate=ar[p.u[5]+g],ss=0.0,x[8];
+    for(uint k=0u;k<8u;k++){
+        uint j=i+k*256u;
+        x[k]=ar[p.u[0]+j]+gate*ar[p.u[4]+t+k*256u];
+        ar[p.u[0]+j]=x[k];
+        ss+=x[k]*x[k];
+    }
+    float v=subgroupAdd(ss);
+    if(subgroupElect())sums[gl_SubgroupID]=v;
+    barrier();
+    float total=sums[0];
+    for(uint k=1u;k<gl_NumSubgroups;k++)total+=sums[k];
+    float inv=inversesqrt(total/2048.0+p.eps);
+    for(uint k=0u;k<8u;k++){
+        uint j=i+k*256u;
+        ar[p.u[1]+j]=prm[p.u[2]+j]*x[k]*inv;
+    }
+}

@@ -1,0 +1,37 @@
+#version 450
+#ifdef SG
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#extension GL_GOOGLE_include_directive : require
+// One workgroup per row and token. NATIVE is the compile-time GGUF codec.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer R { uint raw[]; };
+layout(std430,binding=2) readonly buffer X { vec4 x4[]; };
+layout(std430,binding=3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows, cols, n, xoff, yoff, woffq, woffs; } pc;
+#include "gguf.glsl"
+shared float sums[64];
+void main() {
+    uint row=gl_WorkGroupID.x, token=gl_WorkGroupID.y, t=gl_LocalInvocationID.x;
+    uint width=pc.cols/4u, start=pc.xoff+token*width;
+    float acc=0.0;
+    for (uint i=t;i<width;i+=64u) {
+        vec4 v=readGGUF(pc.woffq*4u,(row*width+i)>>3,i&7u,uint(NATIVE));
+        acc+=dot(v,x4[start+i]);
+    }
+#ifdef SG
+    acc=subgroupAdd(acc);
+    if (subgroupElect()) sums[gl_SubgroupID]=acc;
+    barrier();
+    if (t==0u)
+        for (uint g=1u;g<gl_NumSubgroups;++g) sums[0]+=sums[g];
+#else
+    sums[t]=acc;
+    barrier();
+    for (uint step=32u;step>0u;step>>=1) {
+        if(t<step) sums[t]+=sums[t+step];
+        barrier();
+    }
+#endif
+    if(t==0u) y[pc.yoff+token*pc.rows+row]=sums[0];
+}

@@ -1,0 +1,80 @@
+#version 450
+#ifdef SG
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#extension GL_GOOGLE_include_directive : require
+// One workgroup per output row and expert. Each dispatch uses one cache
+// segment. The job index keeps the original CPU scatter order intact.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer R { uint raw[]; };
+layout(std430,binding=2) readonly buffer X { vec4 x4[]; };
+layout(std430,binding=3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P {
+    uint rows, cols, xbase, ybase, upBytes, codecs;
+    uvec2 job[9]; // raw byte offset, arena row
+} pc;
+#include "gguf.glsl"
+#if FUSED
+shared vec2 sums[64];
+#else
+shared float sums[64];
+#endif
+void main() {
+    uint row=gl_WorkGroupID.x, t=gl_LocalInvocationID.x;
+#ifdef PLAN
+    // Per-step metadata is staged with the input, not embedded in the commands.
+    uvec2 job=floatBitsToUint(x4[pc.job[0].x+gl_WorkGroupID.y].xy);
+#else
+    uvec2 job=pc.job[gl_WorkGroupID.y];
+#endif
+    uint width=pc.cols/4u, start=pc.xbase;
+#if !defined(PLAN) || !FUSED
+    start+=job.y*width;
+#endif
+#if CODEC == 5
+    uint gateType=pc.codecs&255u, upType=pc.codecs>>8;
+#else
+    uint gateType=uint(CODEC), upType=uint(CODEC);
+#endif
+#if FUSED
+    vec2 acc=vec2(0);
+#else
+    float acc=0.0;
+#endif
+    for (uint i=t;i<width;i+=64u) {
+        uint b=(row*width+i)>>3;
+        vec4 x=x4[start+i];
+        float g=dot(readGGUF(job.x,b,i&7u,gateType),x);
+#if FUSED
+        float u=dot(readGGUF(job.x+pc.upBytes,b,i&7u,upType),x);
+        acc+=vec2(g,u);
+#else
+        acc+=g;
+#endif
+    }
+#ifdef SG
+    acc=subgroupAdd(acc);
+    if (subgroupElect()) sums[gl_SubgroupID]=acc;
+    barrier();
+    if (t==0u)
+        for (uint g=1u;g<gl_NumSubgroups;++g) sums[0]+=sums[g];
+#else
+    sums[t]=acc;
+    barrier();
+    for (uint step=32u;step>0u;step>>=1) {
+        if(t<step) sums[t]+=sums[t+step];
+        barrier();
+    }
+#endif
+    if(t==0u) {
+        uint dest=pc.ybase+job.y*pc.rows+row;
+#if FUSED
+        float g=sums[0].x;
+        float e=exp(-min(abs(g),80.0));
+        float sig=g>=0.0 ? 1.0/(1.0+exp(-g)) : e/(1.0+e);
+        y[dest]=g*sig*sums[0].y;
+#else
+        y[dest]=sums[0];
+#endif
+    }
+}

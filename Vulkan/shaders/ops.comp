@@ -1,0 +1,578 @@
+#version 450
+// Small kernels of the single-token (decode) forward pass. One source, one MODE per kernel.
+// binding 0: constant parameters (norm weights, conv weights, ...), 1: recurrent state,
+// 2 and 3: the work arena (the same buffer twice; only binding 2 is used here).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Pm { float prm[]; };
+layout(std430, binding = 1) buffer St { float st[]; };
+layout(std430, binding = 2) buffer Ar { float ar[]; };
+#if MODE >= 8
+// binding 3: the FP16 key/value cache, two halves per word, four words per uvec4
+layout(std430, binding = 3) buffer Kvb { uvec4 kvq[]; };
+#endif
+
+// u: offsets and sizes; s: per-token strides; s[7] = number of tokens (modes 4 and 6 loop over them,
+// the others have one workgroup row per token)
+layout(push_constant) uniform P { uint u[14]; float eps; float sc; uint s[8]; } pc;
+
+shared float red[256];
+
+float sigm(float x)
+{
+    if (x >= 0.0) return 1.0 / (1.0 + exp(-x));
+    x = max(x, -80.0);
+    float e = exp(x);
+    return e / (1.0 + e);
+}
+
+// sum of v over the workgroup (all 256 threads must call it)
+float blocksum(float v)
+{
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1) {
+        if (t < step) red[t] += red[t + step];
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+// maximum of v over the workgroup
+float blockmax(float v)
+{
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1) {
+        if (t < step) red[t] = max(red[t], red[t + step]);
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+#if MODE == 0 || MODE == 14
+// RMS norm of the hc streams: group g = stream.  u0 x, u1 out, u2 weights, u3 dim
+void main()
+{
+    uint t = gl_LocalInvocationID.x, g = gl_WorkGroupID.x, dim = pc.u[3];
+    uint tk = gl_WorkGroupID.y;
+    uint xo = pc.u[0] + tk * pc.s[0] + g * dim, oo = pc.u[1] + tk * pc.s[1] + g * dim, wo = pc.u[2] + g * dim;
+    float ss = 0.0;
+    // Decode mode 14 owns a complete stream. Each lane also reads back
+    // exactly the values it updated. u4 = block, u5 = injection gates.
+    for (uint j = t; j < dim; j += 256u) {
+#if MODE == 14
+        ar[xo+j] += ar[pc.u[5]+g] * ar[pc.u[4]+j];
+#endif
+        ss += ar[xo+j] * ar[xo+j];
+    }
+    ss = blocksum(ss);
+    float r = 1.0 / sqrt(ss / float(dim) + pc.eps);
+    for (uint j = t; j < dim; j += 256u) ar[oo + j] = prm[wo + j] * ar[xo + j] * r;
+}
+#elif MODE == 1
+// low-rank part and injection gates.  u0 lo, u1 lp, u2 inject, u3 rank, u4 hc, u5 hasInject; sc = 1/hc
+void main()
+{
+    uint t = gl_LocalInvocationID.x, tk = gl_WorkGroupID.y;
+    uint lo = pc.u[0] + tk * pc.s[0], lp = pc.u[1] + tk * pc.s[1], ij = pc.u[2] + tk * pc.s[2];
+    for (uint j = t; j < pc.u[3]; j += 256u) {
+        float v = ar[lo + j] * pc.sc;
+        ar[lp + j] = v * sigm(v);
+    }
+    if (pc.u[5] != 0u && t < pc.u[4])
+        ar[ij + t] = 2.0 * sigm(ar[lo + pc.u[3] + t] * pc.sc);
+}
+#elif MODE == 2
+// mixed[j] = sum over streams of sigmoid(gate) * xn * (1/hc).  u0 gate, u1 xn, u2 mixed, u3 dim, u4 hc
+void main()
+{
+    uint j = gl_GlobalInvocationID.x, tk = gl_WorkGroupID.y;
+    if (j >= pc.u[3]) return;
+    uint go = pc.u[0] + tk * pc.s[0], xo = pc.u[1] + tk * pc.s[1];
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.u[4]; s++) {
+        uint k = s * pc.u[3] + j;
+        acc += sigm(ar[go + k]) * ar[xo + k] * pc.sc;
+    }
+    ar[pc.u[2] + tk * pc.s[2] + j] = acc;
+}
+#elif MODE == 3
+// x[s][j] += inject[s] * block[j].  u0 x, u1 block, u2 inject, u3 dim, u4 hc
+void main()
+{
+    uint k = gl_GlobalInvocationID.x, tk = gl_WorkGroupID.y;
+    if (k >= pc.u[3] * pc.u[4]) return;
+    uint s = k / pc.u[3], j = k - s * pc.u[3];
+    ar[pc.u[0] + tk * pc.s[0] + k] += ar[pc.u[2] + tk * pc.s[2] + s] * ar[pc.u[1] + tk * pc.s[1] + j];
+}
+#elif MODE == 4
+// causal depthwise convolution then SiLU over s[7] tokens, one channel per thread; keeps the history.
+// u0 mixed (first convDim values of each token), u1 conved, u2 conv weights, u3 convDim, u4 kernel, u5 history (state)
+void main()
+{
+    uint ch = gl_GlobalInvocationID.x, cd = pc.u[3], K = pc.u[4];
+    if (ch >= cd) return;
+    float h[8];
+    for (uint i = 0u; i + 1u < K; i++) h[i] = st[pc.u[5] + i * cd + ch];
+    for (uint t = 0u; t < pc.s[7]; t++) {
+        float cur = ar[pc.u[0] + t * pc.s[0] + ch];
+        float sum = 0.0;
+        for (uint tap = 0u; tap + 1u < K; tap++) sum += prm[pc.u[2] + ch * K + tap] * h[tap];
+        sum += prm[pc.u[2] + ch * K + K - 1u] * cur;
+        ar[pc.u[1] + t * pc.s[1] + ch] = sum * sigm(sum);
+        for (uint i = 0u; i + 2u < K; i++) h[i] = h[i + 1u];
+        h[K - 2u] = cur;
+    }
+    for (uint i = 0u; i + 1u < K; i++) st[pc.u[5] + i * cd + ch] = h[i];
+}
+#elif MODE == 5
+// l2-normalize queries and keys.  group h < 2*nk.  u0 conved, u1 kd, u2 nk
+void main()
+{
+    uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, kd = pc.u[1];
+    uint c = pc.u[0] + gl_WorkGroupID.y * pc.s[0] + h * kd;
+    float ss = 0.0;
+    for (uint j = t; j < kd; j += 256u) ss += ar[c + j] * ar[c + j];
+    ss = blocksum(ss);
+    float s = 1.0 / sqrt(ss + 1e-6);
+    if (h < pc.u[2]) s /= sqrt(float(kd));
+    for (uint j = t; j < kd; j += 256u) ar[c + j] *= s;
+}
+#elif MODE == 6
+// gated delta rule for one value head per workgroup; thread d owns column d of the state.
+// u0 conved, u1 ab, u2 qkvz (z at +convDim), u3 out, u4 nv, u5 kd, u6 vd, u7 nk, u8 state,
+// u9 params (ssmA[nv], dtBias[nv], ssmNorm[vd]), u10 convDim
+shared float qv[256];
+shared float kv[256];
+void main()
+{
+    uint d = gl_LocalInvocationID.x, head = gl_WorkGroupID.x;
+    uint nv = pc.u[4], kd = pc.u[5], vd = pc.u[6], nk = pc.u[7];
+    uint keyDim = kd * nk;
+    uint kh = head % nk;
+    bool on = d < vd;
+    uint sb = pc.u[8] + head * kd * vd;
+    float A = prm[pc.u[9] + head];
+    float dtb = prm[pc.u[9] + nv + head];
+    for (uint t = 0u; t < pc.s[7]; t++) {
+        uint cv = pc.u[0] + t * pc.s[0], ab = pc.u[1] + t * pc.s[1];
+        uint zz = pc.u[2] + t * pc.s[2] + pc.u[10], oo = pc.u[3] + t * pc.s[3];
+        if (d < kd) {
+            qv[d] = ar[cv + kh * kd + d];
+            kv[d] = ar[cv + keyDim + kh * kd + d];
+        }
+        barrier();
+        float beta = sigm(ar[ab + head]);
+        float alpha = ar[ab + nv + head] + dtb;
+        float decay = alpha > 20.0 ? exp(A * alpha) : exp(A * log(1.0 + exp(alpha)));
+        float mem = 0.0, o = 0.0, val = 0.0;
+        if (on) {
+            val = ar[cv + 2u * keyDim + head * vd + d];
+            for (uint r = 0u; r < kd; r++) {
+                float s = st[sb + r * vd + d] * decay;
+                st[sb + r * vd + d] = s;
+                mem += s * kv[r];
+            }
+            float delta = (val - mem) * beta;
+            for (uint r = 0u; r < kd; r++) {
+                float s = st[sb + r * vd + d] + kv[r] * delta;
+                st[sb + r * vd + d] = s;
+                o += s * qv[r];
+            }
+        }
+        float ss = blocksum(on ? o * o : 0.0);
+        if (on) {
+            float rr = 1.0 / sqrt(ss / float(vd) + pc.eps);
+            float z = ar[zz + head * vd + d];
+            ar[oo + head * vd + d] = o * rr * prm[pc.u[9] + 2u * nv + d] * sigm(z);
+        }
+    }
+}
+#elif MODE == 7
+// h = silu(g) * u over u3 values.  u0 g, u1 u, u2 h
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u[3]) return;
+    float g = ar[pc.u[0] + i];
+    ar[pc.u[2] + i] = g * sigm(g) * ar[pc.u[1] + i];
+}
+#elif MODE == 8
+// attention prep: RMS norm + rotary embedding of the query heads (in place, the gate half stays),
+// and of the key heads, which are stored with the values in the FP16 cache.  Workgroup x < nHeads is a
+// query head, the others are key/value heads.
+// u0 q, u1 k, u2 v, u3 qnorm, u4 knorm, u5 rope table, u6 hd, u7 ropeDim, u8 nHeads, u9 nKv,
+// u10 key cache (words), u11 value cache (words), u12 position of token 0; s0, s1, s2 strides of q, k, v
+shared float sh[256];
+shared float sh2[256];
+void main()
+{
+    uint t = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x, tk = gl_WorkGroupID.y;
+    uint hd = pc.u[6], nH = pc.u[8], nKv = pc.u[9], half_ = pc.u[7] / 2u;
+    uint pos = pc.u[12] + tk;
+    bool isQ = wg < nH;
+    uint kh = isQ ? 0u : wg - nH;
+    uint base = isQ ? pc.u[0] + tk * pc.s[0] + wg * 2u * hd : pc.u[1] + tk * pc.s[1] + kh * hd;
+    uint wo = isQ ? pc.u[3] : pc.u[4];
+    float x = (t < hd) ? ar[base + t] : 0.0;
+    float ss = blocksum(x * x);
+    float r = 1.0 / sqrt(ss / float(hd) + pc.eps);
+    float nx = (t < hd) ? prm[wo + t] * x * r : 0.0;
+    sh[t] = nx;
+    barrier();
+    uint ro = pc.u[5] + pos * pc.u[7];
+    float o = nx;
+    if (t < half_) o = sh[t] * prm[ro + t] - sh[t + half_] * prm[ro + half_ + t];
+    else if (t < 2u * half_) o = sh[t] * prm[ro + t - half_] + sh[t - half_] * prm[ro + t];
+    if (isQ) {
+        if (t < hd) ar[base + t] = o;
+    } else {
+        sh2[t] = o;
+        barrier();
+        uint nk = nKv * hd;
+        if (t < hd && (t & 1u) == 0u) {
+            uint w = pc.u[10] + (pos * nk + kh * hd + t) / 2u;
+            kvq[w >> 2][w & 3u] = packHalf2x16(vec2(sh2[t], sh2[t + 1u]));
+            uint vb = pc.u[2] + tk * pc.s[2] + kh * hd + t;
+            uint wv = pc.u[11] + (pos * nk + kh * hd + t) / 2u;
+            kvq[wv >> 2][wv & 3u] = packHalf2x16(vec2(ar[vb], ar[vb + 1u]));
+        }
+    }
+}
+#elif MODE == 9
+// sparse attention indexer, per token: query heads (norm + rotary, in place) and, when a token
+// completes a group of `pool` positions, the pooled key of that group (mean of the raw keys,
+// norm, rotary at the position of the group's first token), written to the pool array.
+// u0 iq, u1 ik, u2 iq norm, u3 ik norm, u4 rope table, u5 idxHeads, u6 idxDim, u7 ropeDim, u8 pool,
+// u9 pool array (state), u10 tail (state), u11 position of token 0; s0, s1 strides of iq, ik
+shared float sh[256];
+void main()
+{
+    uint t = gl_LocalInvocationID.x, wg = gl_WorkGroupID.x, tk = gl_WorkGroupID.y;
+    uint dm = pc.u[6], half_ = pc.u[7] / 2u, pool = pc.u[8];
+    uint pos = pc.u[11] + tk;
+    bool head = wg < pc.u[5];
+    float x = 0.0;
+    uint base = 0u;
+    if (head) {
+        base = pc.u[0] + tk * pc.s[0] + wg * dm;
+        if (t < dm) x = ar[base + t];
+    } else {
+        if ((pos + 1u) % pool != 0u) return;
+        uint first = pos + 1u - pool;
+        if (t < dm) {
+            for (uint r = 0u; r < pool; r++) {
+                uint u = first + r;
+                x += (u >= pc.u[11]) ? ar[pc.u[1] + (u - pc.u[11]) * pc.s[1] + t] : st[pc.u[10] + (u % pool) * dm + t];
+            }
+            x /= float(pool);
+        }
+    }
+    float ss = blocksum(x * x);
+    float rr = 1.0 / sqrt(ss / float(dm) + pc.eps);
+    float nx = (t < dm) ? prm[(head ? pc.u[2] : pc.u[3]) + t] * x * rr : 0.0;
+    sh[t] = nx;
+    barrier();
+    uint rpos = head ? pos : pos + 1u - pool;
+    uint ro = pc.u[4] + rpos * pc.u[7];
+    float o = nx;
+    if (t < half_) o = sh[t] * prm[ro + t] - sh[t + half_] * prm[ro + half_ + t];
+    else if (t < 2u * half_) o = sh[t] * prm[ro + t - half_] + sh[t - half_] * prm[ro + t];
+    if (t < dm) {
+        if (head) ar[base + t] = o;
+        else st[pc.u[9] + (pos / pool) * dm + t] = o;
+    }
+}
+#elif MODE == 10
+// raw indexer keys of the last `pool` tokens of the batch into the tail.  u0 ik, u1 tail, u2 idxDim,
+// u3 pool, u4 position of token 0; s1 stride of ik; one workgroup row per token
+void main()
+{
+    uint j = gl_GlobalInvocationID.x, tk = gl_WorkGroupID.y;
+    if (j >= pc.u[2]) return;
+    if (tk + pc.u[3] < pc.s[7]) return;
+    uint pos = pc.u[4] + tk;
+    st[pc.u[1] + (pos % pc.u[3]) * pc.u[2] + j] = ar[pc.u[0] + tk * pc.s[1] + j];
+}
+#elif MODE == 11
+// score of every pooled group for the token: sum over indexer heads of max(0, q . pooled key).
+// Only tokens with more complete groups than `take` need it.
+// u0 iq, u1 pool array (state), u2 scores, u3 idxHeads, u4 idxDim, u5 pool, u6 take, u7 position of
+// token 0, u8 score row length; s0 stride of iq.  x = block of 256 groups
+shared float qsh[1024];
+void main()
+{
+    uint t = gl_LocalInvocationID.x, tk = gl_WorkGroupID.y;
+    uint pool = pc.u[5];
+    uint complete = (pc.u[7] + tk + 1u) / pool;
+    if (complete <= pc.u[6]) return;
+    uint nh = pc.u[3], dm = pc.u[4];
+    for (uint i = t; i < nh * dm; i += 256u) qsh[i] = ar[pc.u[0] + tk * pc.s[0] + i];
+    barrier();
+    uint g = gl_WorkGroupID.x * 256u + t;
+    if (g >= complete) return;
+    float acc[8];
+    for (uint h = 0u; h < 8u; h++) acc[h] = 0.0;
+    uint pb = pc.u[1] + g * dm;
+    for (uint j = 0u; j < dm; j++) {
+        float pv = st[pb + j];
+        for (uint h = 0u; h < 8u; h++)
+            if (h < nh) acc[h] += qsh[h * dm + j] * pv;
+    }
+    float sc = 0.0;
+    for (uint h = 0u; h < 8u; h++)
+        if (h < nh && acc[h] > 0.0) sc += acc[h];
+    ar[pc.u[2] + tk * pc.u[8] + g] = sc;
+}
+#elif MODE == 12
+// the `take` best groups of every token, in group order (ties go to the lower group).  A radix
+// select finds the take-th largest score, then the groups are compacted in order.
+// u0 scores, u1 selection (take per token), u2 take, u3 pool, u4 position of token 0, u5 score row length
+shared uint hist[256];
+shared uint sPrefix;
+shared uint sK;
+shared uint scA[256];
+shared uint scB[256];
+
+void round_(uint shift, uint maskHi, uint row, uint complete)
+{
+    uint t = gl_LocalInvocationID.x;
+    hist[t] = 0u;
+    barrier();
+    for (uint g = t; g < complete; g += 256u) {
+        uint b = floatBitsToUint(ar[row + g]);
+        if ((b & maskHi) == (sPrefix & maskHi)) atomicAdd(hist[(b >> shift) & 255u], 1u);
+    }
+    barrier();
+    if (t == 0u) {
+        uint cum = 0u, k = sK, b = 255u;
+        for (;;) {
+            if (cum + hist[b] >= k || b == 0u) break;
+            cum += hist[b];
+            b--;
+        }
+        sK = k - cum;
+        sPrefix |= b << shift;
+    }
+    barrier();
+}
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x, tk = gl_WorkGroupID.y;
+    uint take = pc.u[2];
+    uint complete = (pc.u[4] + tk + 1u) / pc.u[3];
+    if (complete <= take) return;
+    uint row = pc.u[0] + tk * pc.u[5];
+    if (t == 0u) { sPrefix = 0u; sK = take; }
+    barrier();
+    round_(24u, 0u, row, complete);
+    round_(16u, 0xFF000000u, row, complete);
+    round_(8u, 0xFFFF0000u, row, complete);
+    round_(0u, 0xFFFFFF00u, row, complete);
+    uint thr = sPrefix, kt = sK;
+    uint chunk = (complete + 255u) / 256u;
+    uint lo = t * chunk, hi = min(lo + chunk, complete);
+    uint gtc = 0u, eqc = 0u;
+    for (uint g = lo; g < hi; g++) {
+        uint b = floatBitsToUint(ar[row + g]);
+        if (b > thr) gtc++;
+        else if (b == thr) eqc++;
+    }
+    scA[t] = eqc;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1) {
+        uint v = (t >= off) ? scA[t - off] : 0u;
+        barrier();
+        scA[t] += v;
+        barrier();
+    }
+    uint eqStart = scA[t] - eqc;
+    int rem = int(kt) - int(eqStart);
+    uint inc = gtc + uint(clamp(rem, 0, int(eqc)));
+    scB[t] = inc;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1) {
+        uint v = (t >= off) ? scB[t - off] : 0u;
+        barrier();
+        scB[t] += v;
+        barrier();
+    }
+    uint outPos = scB[t] - inc;
+    uint e = eqStart;
+    uint ob = pc.u[1] + tk * take;
+    for (uint g = lo; g < hi; g++) {
+        uint b = floatBitsToUint(ar[row + g]);
+        bool use = false;
+        if (b > thr) use = true;
+        else if (b == thr) {
+            use = e < kt;
+            e++;
+        }
+        if (use) {
+            ar[ob + outPos] = float(g);
+            outPos++;
+        }
+    }
+}
+#elif MODE == 13
+// attention of one head of one token over the selected cells: the groups chosen by the indexer
+// (or all groups while there are no more than `take`) and the incomplete group at the end.
+// Output is gated with sigmoid of the gate half of the query.
+// u0 q, u1 ctx, u2 selection, u3 key cache (words), u4 value cache (words), u5 hd, u6 nHeads, u7 nKv,
+// u8 take, u9 pool, u10 position of token 0; s0, s1, s2 strides of q, ctx and selection; sc = 1/sqrt(hd)
+shared float qs[256];
+#ifdef SPLIT
+shared float att[320];
+shared uint rowI[320];
+#else
+shared float att[2560];
+shared uint rowI[2560];
+#endif
+shared float part[512];
+shared float exch[512];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x, head = gl_WorkGroupID.x, tk = gl_WorkGroupID.y;
+    uint hd = pc.u[5], nH = pc.u[6], nKv = pc.u[7], take = pc.u[8], pool = pc.u[9];
+    uint nk = nKv * hd;
+    uint kvh = head / (nH / nKv);
+    uint pos = pc.u[10] + tk;
+    uint complete = (pos + 1u) / pool;
+    bool ident = complete <= take;
+    uint nsel = ident ? complete : take;
+    uint ns = nsel * pool;
+    uint mc = ns + (pos + 1u - complete * pool);
+    uint first = 0u;
+#ifdef SPLIT
+    uint slice = head % 8u;
+    head /= 8u;
+    kvh = head / (nH / nKv);
+    first = mc * slice / 8u;
+    mc = mc * (slice + 1u) / 8u - first;
+#endif
+    uint selBase = pc.u[2] + tk * pc.s[2];
+    uint qb = pc.u[0] + tk * pc.s[0] + head * 2u * hd;
+    if (t < hd) qs[t] = ar[qb + t];
+    barrier();
+    // cache position of every selected cell, once (the loops below would otherwise wait on it)
+    for (uint c = t; c < mc; c += 256u) {
+        uint row;
+        uint cell = first + c;
+        if (cell < ns) {
+            uint gi = cell / pool;
+            uint g = ident ? gi : uint(ar[selBase + gi]);
+            row = g * pool + (cell - gi * pool);
+        } else row = complete * pool + (cell - ns);
+        rowI[c] = row;
+    }
+    barrier();
+    uint lane = t & 7u, slot = t >> 3;
+    uint hq = (hd + 63u) / 64u;
+    uint kq = pc.u[3] / 4u;
+    uint nit = (mc + 31u) / 32u;
+    for (uint it = 0u; it < nit; it++) {
+        uint c = it * 32u + slot;
+        float s = 0.0;
+        if (c < mc) {
+            uint row = rowI[c];
+            uint b4 = kq + (row * nk + kvh * hd) / 8u;
+            for (uint i = 0u; i < hq; i++) {
+                if ((lane + 8u * i) * 8u >= hd) break;
+                uvec4 w = kvq[b4 + lane + 8u * i];
+                uint qo = (lane + 8u * i) * 8u;
+                vec2 a0 = unpackHalf2x16(w.x), a1 = unpackHalf2x16(w.y), a2 = unpackHalf2x16(w.z), a3 = unpackHalf2x16(w.w);
+                s += a0.x * qs[qo] + a0.y * qs[qo + 1u] + a1.x * qs[qo + 2u] + a1.y * qs[qo + 3u]
+                   + a2.x * qs[qo + 4u] + a2.y * qs[qo + 5u] + a3.x * qs[qo + 6u] + a3.y * qs[qo + 7u];
+            }
+        }
+        uint par = (it & 1u) * 256u;
+        part[par + t] = s;
+        barrier();
+        if (lane == 0u && c < mc) {
+            float r = 0.0;
+            for (uint i = 0u; i < 8u; i++) r += part[par + t + i];
+            att[c] = r * pc.sc;
+        }
+    }
+    barrier();
+    float mx = -3.0e38;
+    for (uint c = t; c < mc; c += 256u) mx = max(mx, att[c]);
+    mx = blockmax(mx);
+    float sum = 0.0;
+    for (uint c = t; c < mc; c += 256u) {
+        float e = exp(att[c] - mx);
+        att[c] = e;
+        sum += e;
+    }
+    sum = blocksum(sum);
+    float inv = 1.0 / sum;
+    uint hd2 = hd / 2u;
+    uint nph = 256u / hd2;
+    uint w2 = t % hd2, ph = t / hd2;
+    float a0 = 0.0, a1 = 0.0;
+    if (ph < nph) {
+        uint vq = pc.u[4];
+        for (uint c0 = ph; c0 < mc; c0 += 4u * nph) {
+            vec2 vv[4];
+            float wv[4];
+            for (uint k = 0u; k < 4u; k++) {
+                uint c = c0 + k * nph;
+                bool ok = c < mc;
+                uint wd = vq + ((ok ? rowI[c] : 0u) * nk + kvh * hd) / 2u + w2;
+                vv[k] = unpackHalf2x16(kvq[wd >> 2][wd & 3u]);
+                wv[k] = ok ? att[c] * inv : 0.0;
+            }
+            for (uint k = 0u; k < 4u; k++) {
+                a0 += wv[k] * vv[k].x;
+                a1 += wv[k] * vv[k].y;
+            }
+        }
+        exch[2u * t] = a0;
+        exch[2u * t + 1u] = a1;
+    }
+    barrier();
+    if (ph == 0u) {
+        for (uint i = 1u; i < nph; i++) {
+            a0 += exch[2u * (t + i * hd2)];
+            a1 += exch[2u * (t + i * hd2) + 1u];
+        }
+#ifdef SPLIT
+        uint dst = pc.u[11] + gl_WorkGroupID.x * (hd + 2u);
+        if (w2 == 0u) { ar[dst] = mx; ar[dst+1u] = sum; }
+        ar[dst+2u+2u*w2] = a0;
+        ar[dst+3u+2u*w2] = a1;
+#else
+        uint gb = qb + hd + 2u * w2;
+        uint ob = pc.u[1] + tk * pc.s[1] + head * hd + 2u * w2;
+        ar[ob] = a0 * sigm(ar[gb]);
+        ar[ob + 1u] = a1 * sigm(ar[gb + 1u]);
+#endif
+    }
+}
+#elif MODE == 15
+// Merge normalized partial values using their local softmax maxima and sums.
+void main() {
+    uint h=gl_WorkGroupID.x, t=gl_LocalInvocationID.x, hd=pc.u[5];
+    if (t>=hd) return;
+    uint base=pc.u[11]+h*8u*(hd+2u);
+    float mx=-3.0e38;
+    for (uint i=0u;i<8u;i++) mx=max(mx,ar[base+i*(hd+2u)]);
+    float mass=0.0, value=0.0;
+    for (uint i=0u;i<8u;i++) {
+        uint b=base+i*(hd+2u);
+        float w=exp(ar[b]-mx)*ar[b+1u];
+        mass+=w;
+        value+=ar[b+2u+t]*w;
+    }
+    ar[pc.u[1]+h*hd+t]=value/mass*sigm(ar[pc.u[0]+(2u*h+1u)*hd+t]);
+}
+#endif

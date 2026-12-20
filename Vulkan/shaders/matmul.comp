@@ -1,0 +1,94 @@
+#version 450
+#ifdef SG
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+// y[v][r] = dot(row r of the weights, x[v]) for v in a tile of NVT vectors.
+// MODE 0: Q8_0 (quants as 8 words per 32 values + one float scale per block)
+// MODE 1: BF16 weights, MODE 2: F16 weights (two values per word)
+layout(local_size_x = 64) in;
+
+#if MODE == 0
+layout(std430, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer S { float s[]; };
+#else
+layout(std430, binding = 0) readonly buffer W { uvec2 w2[]; };
+layout(std430, binding = 1) readonly buffer S { float s[]; };   // unused
+#endif
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+
+layout(push_constant) uniform P { uint rows; uint cols; uint n; uint xoff; uint yoff; uint woffq; uint woffs; } pc;
+
+#ifdef SINGLE_TOKEN
+const uint NVT = 1;
+#else
+const uint NVT = 4;
+#endif
+shared float red[NVT][64];
+
+#if MODE == 0
+float dot8(uint word, vec4 x)
+{
+    return float(bitfieldExtract(int(word), 0, 8)) * x.x
+         + float(bitfieldExtract(int(word), 8, 8)) * x.y
+         + float(bitfieldExtract(int(word), 16, 8)) * x.z
+         + float(bitfieldExtract(int(word), 24, 8)) * x.w;
+}
+#elif MODE == 1
+float dot16(uvec2 w, vec4 x)
+{
+    return uintBitsToFloat(w.x << 16) * x.x + uintBitsToFloat(w.x & 0xFFFF0000u) * x.y
+         + uintBitsToFloat(w.y << 16) * x.z + uintBitsToFloat(w.y & 0xFFFF0000u) * x.w;
+}
+#else
+float dot16(uvec2 w, vec4 x)
+{
+    vec2 a = unpackHalf2x16(w.x);
+    vec2 b = unpackHalf2x16(w.y);
+    return a.x * x.x + a.y * x.y + b.x * x.z + b.y * x.w;
+}
+#endif
+
+void main()
+{
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 32768u;
+    if (row >= pc.rows) return;
+    uint v0 = gl_WorkGroupID.y * NVT;
+    uint t = gl_LocalInvocationID.x;
+    uint per = pc.cols / 4u;                 // vec4 groups per row
+    uint xrow[NVT];
+    for (uint i = 0; i < NVT; i++) xrow[i] = pc.xoff + min(v0 + i, pc.n - 1u) * per;
+
+    float acc[NVT];
+    for (uint i = 0; i < NVT; i++) acc[i] = 0.0;
+
+    for (uint i = t; i < per; i += 64u) {
+#if MODE == 0
+        uint word = q[pc.woffq + row * per + i];
+        float sc = s[pc.woffs + ((row * per + i) >> 3)];
+        for (uint k = 0; k < NVT; k++)
+            acc[k] += sc * dot8(word, x4[xrow[k] + i]);
+#else
+        uvec2 w = w2[pc.woffq + row * per + i];
+        for (uint k = 0; k < NVT; k++)
+            acc[k] += dot16(w, x4[xrow[k] + i]);
+#endif
+    }
+
+#ifdef SG
+    float partial = subgroupAdd(acc[0]);
+    if (subgroupElect()) red[0][gl_SubgroupID] = partial;
+    barrier();
+    if (t == 0u)
+        for (uint g = 1u; g < gl_NumSubgroups; ++g) red[0][0] += red[0][g];
+#else
+    for (uint k = 0; k < NVT; k++) red[k][t] = acc[k];
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1) {
+        if (t < step)
+            for (uint k = 0; k < NVT; k++) red[k][t] += red[k][t + step];
+        barrier();
+    }
+#endif
+    if (t < NVT && v0 + t < pc.n) y[pc.yoff + (v0 + t) * pc.rows + row] = red[t][0];
+}

@@ -1,0 +1,49 @@
+#version 450
+// Turns raw GGUF blocks of one weight matrix into the layout of the matrix shaders:
+// 8 words of int8 quants and one float scale for each run of 32 weights.
+// Q8_0 is copied; the k-quants and IQ4_XS are decoded to floats and rounded to int8 with the
+// largest value of each 32 as scale (an error of 1/254 of that value, far below the quantization step).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer R { uint raw[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint qo[]; };
+layout(std430, binding = 2) writeonly buffer S { float so[]; };
+// u0 raw byte offset, u1 output blocks of 32, u2 q word offset, u3 scale offset, u4 type
+layout(push_constant) uniform P { uint u[14]; float eps; float sc; } pc;
+
+#extension GL_GOOGLE_include_directive : require
+#include "gguf.glsl"
+shared float red[64];
+
+// four consecutive weights (index l .. l+3 of group g inside super-block sb) as floats; type > 0
+void main()
+{
+    uint gid = gl_GlobalInvocationID.x, lt = gl_LocalInvocationID.x;
+    uint blk = gid >> 3, j = gid & 7u;
+    bool live = blk < pc.u[1];
+    uint type = pc.u[4];
+    uint l = 4u*j;
+    vec4 v = vec4(0.0);
+    if (live && type != 0u) v = readGGUF(pc.u[0],blk,j,type);
+    if (type == 0u) {
+        if (!live) return;
+        uint b0 = pc.u[0] + blk * 34u;
+        if (j == 0u) so[pc.u[3] + blk] = h16(b0);
+        uint w = 0u;
+        for (uint k = 0u; k < 4u; k++) w |= byteAt(b0 + 2u + l + k) << (8u * k);
+        qo[pc.u[2] + blk * 8u + j] = w;
+        return;
+    }
+    float m = max(max(abs(v[0]), abs(v[1])), max(abs(v[2]), abs(v[3])));
+    red[lt] = m;
+    barrier();
+    uint base = lt & ~7u;
+    float mm = 0.0;
+    for (uint k = 0u; k < 8u; k++) mm = max(mm, red[base + k]);
+    if (!live) return;
+    float s = mm / 127.0;
+    float inv = s > 0.0 ? 1.0 / s : 0.0;
+    if (j == 0u) so[pc.u[3] + blk] = s;
+    uint w = 0u;
+    for (uint k = 0u; k < 4u; k++) w |= (uint(int(round(v[k] * inv))) & 255u) << (8u * k);
+    qo[pc.u[2] + blk * 8u + j] = w;
+}

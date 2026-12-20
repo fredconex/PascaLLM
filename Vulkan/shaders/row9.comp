@@ -1,0 +1,50 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+layout(std430,binding=0) readonly buffer Q {uvec2 q[];};
+layout(std430,binding=1) readonly buffer S {float scale[];};
+layout(std430,binding=2) buffer A {float ar[];};
+layout(std430,binding=3) readonly buffer Tail {uint raw[];};
+layout(push_constant) uniform P {uint rows,cols,tailRows,xoff,yoff,tailOff,tailDst;} p;
+float dot4(uint w,uint x){
+    return float(bitfieldExtract(int(w),0,8))*ar[x]+float(bitfieldExtract(int(w),8,8))*ar[x+1u]
+          +float(bitfieldExtract(int(w),16,8))*ar[x+2u]+float(bitfieldExtract(int(w),24,8))*ar[x+3u];
+}
+shared float parts[8];
+void main(){
+    uint row=gl_WorkGroupID.x+32768u*gl_WorkGroupID.z, t=gl_LocalInvocationID.x;
+    if(row>=p.rows+p.tailRows)return;
+    bool tail=row>=p.rows;
+    uint r=tail?row-p.rows:row, width=p.cols/8u;
+    float sum=0.0;
+    for(uint i=t;i<width;i+=32u){
+        uint index=r*width+i,x=p.xoff*4u+i*8u;
+        uvec2 w;float s;
+        if(tail){
+            // Original Q8_0 blocks are seventeen halfwords each.
+            uint halfOffset=(index/4u)*17u;
+            uint b=p.tailOff+halfOffset/2u;
+            s=unpackHalf2x16(raw[b])[halfOffset%2u];
+            uint j=b+(i%4u)*2u;
+            if((halfOffset&1u)==0u)
+                w=uvec2((raw[j]>>16)|(raw[j+1u]<<16),(raw[j+1u]>>16)|(raw[j+2u]<<16));
+            else w=uvec2(raw[j+1u],raw[j+2u]);
+        }else{
+            w=q[index];s=scale[index/4u];
+        }
+        sum+=s*(dot4(w.x,x)+dot4(w.y,x+4u));
+    }
+    float v=subgroupAdd(sum);
+    uint dst=(tail?p.tailDst:p.yoff)+r;
+    if(gl_NumSubgroups==1u){
+        if(subgroupElect())ar[dst]=v;
+    }else{
+        if(subgroupElect())parts[gl_SubgroupID]=v;
+        barrier();
+        if(t==0u){
+            float total=parts[0];
+            for(uint j=1u;j<gl_NumSubgroups;j++)total+=parts[j];
+            ar[dst]=total;
+        }
+    }
+}
